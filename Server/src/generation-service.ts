@@ -358,7 +358,7 @@ export class GenerationService {
         isDev: this.configuration.development,
         ready: ready && !this.activeID,
         speech: {
-          modelID: "whisper-large-v3-turbo",
+          modelID: this.speechModelID,
           backend: this.speechBackend,
           ready: state.speechLoaded,
         },
@@ -1066,7 +1066,7 @@ export class GenerationService {
       record.detectedLanguage = speech.language;
       record.recognitionHints = speech.hints;
       record.speech = {
-        modelID: "whisper-large-v3-turbo",
+        modelID: this.speechModelID,
         modelSHA256: speech.modelSHA256,
         backend: this.speechBackend,
         engineVersion: speech.engineVersion,
@@ -1269,8 +1269,11 @@ export class GenerationService {
         this.warmTask = undefined;
       });
   }
+  private get speechModelID() {
+    return this.inference.speechModelID ?? "parakeet-unified-en-0.6b";
+  }
   private get speechBackend() {
-    return process.platform === "darwin" ? "whisper.cpp/Metal" : "whisper.cpp";
+    return process.platform === "darwin" ? "transcribe.cpp/Metal" : "transcribe.cpp";
   }
   private get proofBackend() {
     return process.platform === "darwin" ? "MLX" : "llama.cpp";

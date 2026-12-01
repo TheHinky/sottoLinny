@@ -169,15 +169,15 @@ proof_model="${SOTTO_TEXT_MODEL:-}"
 if [[ "$(uname -s)" == Darwin ]]; then
     # Reuse model weights only. User recordings, preferences, and credentials
     # are never imported from the installed app.
-    speech_model="${speech_model:-$HOME/Library/Application Support/Murmur/Models/ggml-large-v3-turbo.bin}"
+    speech_model="${speech_model:-$HOME/Library/Application Support/Murmur/Models/parakeet-unified-en-0.6b-Q8_0.gguf}"
     proof_model="${proof_model:-$HOME/.murmur/models/Qwen3-4B-Instruct-2507-MLX-4bit}"
 else
     # Linux: weights installed by scripts/setup-linux-server.sh.
-    speech_model="${speech_model:-$state_dir/models/ggml-large-v3-turbo.bin}"
+    speech_model="${speech_model:-$state_dir/models/parakeet-unified-en-0.6b-Q8_0.gguf}"
     proof_model="${proof_model:-$state_dir/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf}"
 fi
 if [[ ! -f "$speech_model" || ! -e "$proof_model" ]]; then
-    printf 'Set SOTTO_SPEECH_MODEL and SOTTO_TEXT_MODEL to installed Whisper and Qwen weights.\n' >&2
+    printf 'Set SOTTO_SPEECH_MODEL and SOTTO_TEXT_MODEL to installed speech and Qwen weights.\n' >&2
     if [[ "$(uname -s)" == Linux ]]; then printf 'On Linux, run scripts/setup-linux-server.sh first.\n' >&2; fi
     exit 1
 fi

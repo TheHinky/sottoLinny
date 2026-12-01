@@ -1,8 +1,30 @@
-/** Immutable identities shared with SpeechModel.turbo / TextModel.qwen in Swift. */
-export const speechModelPin = {
+import { basename } from "node:path";
+
+/** Immutable identities for pinned speech and text models. */
+export const parakeetUnifiedEnPin = {
+  bytes: 731_357_568,
+  sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+};
+
+export const whisperLargeV3TurboPin = {
   bytes: 1_624_555_275,
   sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
 };
+
+export const speechModelPin = parakeetUnifiedEnPin;
+
+export function resolveSpeechModelSpec(modelPath: string) {
+  if (basename(modelPath) === "ggml-large-v3-turbo.bin") {
+    return {
+      id: "whisper-large-v3-turbo",
+      pin: whisperLargeV3TurboPin,
+    };
+  }
+  return {
+    id: "parakeet-unified-en-0.6b",
+    pin: parakeetUnifiedEnPin,
+  };
+}
 
 export const linuxProofModelPin = {
   bytes: 2_497_281_120,

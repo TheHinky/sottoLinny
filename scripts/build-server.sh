@@ -27,7 +27,7 @@ for dependency in "${dependencies[@]}"; do
     fi
 done
 if [[ "${SOTTO_SKIP_NATIVE:-0}" != 1 && \
-      ( ! -f vendor/whisper.cpp/include/whisper.h || ! -f vendor/llama.cpp/include/llama.h ) ]]; then
+      ( ! -f vendor/transcribe.cpp/include/transcribe.h || ! -f vendor/whisper.cpp/examples/json.hpp || ! -f vendor/llama.cpp/include/llama.h ) ]]; then
     git submodule update --init --recursive
 fi
 
@@ -101,7 +101,7 @@ if [[ "$server_platform" == Darwin ]]; then
     codesign --force --sign - --entitlements Server/entitlements.plist "$staging_dir/sotto-server"
 fi
 cp "$vad_model" "$staging_dir/resources/silero-vad.bin"
-for library in whisper llama; do
+for library in transcribe whisper llama; do
     license_path="$project_dir/vendor/$library.cpp/LICENSE"
     if [[ ! -f "$license_path" && "${SOTTO_SKIP_NATIVE:-0}" == 1 ]]; then
         license_path="$(dirname "$vad_model")/$library-LICENSE.txt"

@@ -7,9 +7,9 @@ sha256_of() {
 }
 
 model_dir="${SOTTO_MODEL_DIR:-${MURMUR_MODEL_DIR:-$HOME/Library/Application Support/Murmur/Models}}"
-model_name="ggml-large-v3-turbo.bin"
-model_sha="1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
-model_url="https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/$model_name"
+model_name="parakeet-unified-en-0.6b-Q8_0.gguf"
+model_sha="4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
+model_url="https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/$model_name"
 mkdir -p "$model_dir"
 
 verify_model() {
@@ -23,7 +23,7 @@ if [[ -f "$model_dir/$model_name" ]] && verify_model "$model_dir/$model_name"; t
     exit 0
 fi
 
-printf 'Downloading Whisper large-v3-turbo (1.62 GB).\n'
+printf 'Downloading Parakeet Unified English 0.6B (731 MB).\n'
 curl --fail --location --retry 3 --connect-timeout 20 --continue-at - \
     --output "$model_dir/$model_name.download" "$model_url"
 printf 'Verifying SHA-256…\n'

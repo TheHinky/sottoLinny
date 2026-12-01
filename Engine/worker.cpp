@@ -1,28 +1,18 @@
-#include "whisper.h"
+#include "transcribe.h"
+#include "transcribe/vad.h"
 #include "json.hpp"
 
-// whisper.cpp vendors dr_wav inside miniaudio. Compile only its file decoder;
-// microphone ownership and recording permissions stay in the macOS app.
-#define MA_NO_DEVICE_IO
-#define MA_NO_THREADING
-#define MA_NO_ENCODING
-#define MA_NO_GENERATION
-#define MA_NO_RESOURCE_MANAGER
-#define MA_NO_NODE_GRAPH
-#define MA_NO_ENGINE
-#define MA_NO_FLAC
-#define MA_NO_MP3
-#define MINIAUDIO_IMPLEMENTATION
-#include "miniaudio.h"
+#define DR_WAV_IMPLEMENTATION
+#include "dr_wav.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -44,11 +34,13 @@ namespace {
 
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+constexpr int kSampleRate = 16000;
 constexpr size_t maxRequestBytes = 1024 * 1024;
 constexpr size_t maxVocabularyBytes = 384 * 1024;
 constexpr size_t maxPromptBytes = 8192;
-constexpr size_t minSamples = WHISPER_SAMPLE_RATE / 5;
-constexpr size_t maxSamples = WHISPER_SAMPLE_RATE * 180;
+constexpr size_t minSamples = kSampleRate / 5;
+constexpr size_t maxSamples = kSampleRate * 180;
+constexpr size_t parakeetTailPadSamples = kSampleRate * 2 / 5; // 400 ms trailing silence pad.
 
 void emit(const json &event) {
     std::cout << event.dump(-1, ' ', false, json::error_handler_t::replace) << '\n' << std::flush;
@@ -61,10 +53,12 @@ void emitError(const std::string &message, const std::string &id = {}) {
     emit(event);
 }
 
-void libraryLog(ggml_log_level level, const char *message, void *) {
+void libraryLog(transcribe_log_level level, const char *message, void *) {
     // No debug logs: upstream debug output can contain decoded tokens.
-    if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) {
+    if (message && (level == TRANSCRIBE_LOG_LEVEL_ERROR || level == TRANSCRIBE_LOG_LEVEL_WARN)) {
         std::fputs(message, stderr);
+        const size_t length = std::strlen(message);
+        if (length == 0 || message[length - 1] != '\n') std::fputc('\n', stderr);
     }
 }
 
@@ -113,13 +107,13 @@ std::variant<Audio, std::string> readAudio(const std::string &path) {
         return "The recording cannot be read or exceeds the 32 MB limit.";
     }
 
-    ma_dr_wav wav{};
-    if (!ma_dr_wav_init_file(&wav, path.c_str(), nullptr)) {
+    drwav wav{};
+    if (!drwav_init_file(&wav, path.c_str(), nullptr)) {
         return "The recording is not a readable WAV file.";
     }
-    const auto finish = [&wav](ma_dr_wav *) { ma_dr_wav_uninit(&wav); };
-    const std::unique_ptr<ma_dr_wav, decltype(finish)> guard(&wav, finish);
-    if (wav.channels != 1 || wav.sampleRate != WHISPER_SAMPLE_RATE) {
+    const auto finish = [&wav](drwav *) { drwav_uninit(&wav); };
+    const std::unique_ptr<drwav, decltype(finish)> guard(&wav, finish);
+    if (wav.channels != 1 || wav.sampleRate != kSampleRate) {
         return "The recording must be mono, 16 kHz WAV audio.";
     }
     if (!((wav.translatedFormatTag == 1 && wav.bitsPerSample == 16) ||
@@ -131,7 +125,7 @@ std::variant<Audio, std::string> readAudio(const std::string &path) {
     }
 
     std::vector<float> samples(static_cast<size_t>(wav.totalPCMFrameCount));
-    const auto frames = ma_dr_wav_read_pcm_frames_f32(&wav, samples.size(), samples.data());
+    const auto frames = drwav_read_pcm_frames_f32(&wav, samples.size(), samples.data());
     if (frames != samples.size()) return "The recording is incomplete.";
 
     double squareSum = 0;
@@ -142,10 +136,9 @@ std::variant<Audio, std::string> readAudio(const std::string &path) {
         squareSum += static_cast<double>(sample) * sample;
         peak = std::max(peak, std::abs(sample));
     }
-    // This is deliberately conservative. Whisper's no-speech probability does
-    // the semantic filtering; an amplitude gate just avoids decoding silence.
+    // Conservative amplitude gate before Silero VAD avoids decoding flat silence.
     const bool silent = peak < 0.002f || std::sqrt(squareSum / samples.size()) < 0.0003;
-    const double duration = static_cast<double>(samples.size()) / WHISPER_SAMPLE_RATE;
+    const double duration = static_cast<double>(samples.size()) / kSampleRate;
     return Audio{std::move(samples), duration, silent};
 }
 
@@ -154,19 +147,6 @@ std::string trim(std::string text) {
     const auto first = text.find_first_not_of(space);
     if (first == std::string::npos) return {};
     return text.substr(first, text.find_last_not_of(space) - first + 1);
-}
-
-struct Progress {
-    const std::string &id;
-    int last = -1;
-};
-
-void reportProgress(whisper_context *, whisper_state *, int value, void *opaque) {
-    auto &progress = *static_cast<Progress *>(opaque);
-    value = std::clamp(value, 0, 100);
-    if (value <= progress.last) return;
-    progress.last = value;
-    emit({{"type", "progress"}, {"id", progress.id}, {"value", value / 100.0}});
 }
 
 std::optional<std::string> stringField(const json &request, const char *key) {
@@ -180,8 +160,6 @@ std::optional<std::string> stringField(const json &request, const char *key) {
 std::variant<std::vector<std::string>, std::string> vocabularyTerms(const json &request) {
     const auto field = request.find("vocabularyTerms");
     if (field == request.end()) {
-        // Older callers supplied unstructured text. Preserve it as one complete
-        // hint, or omit all of it if it cannot fit; never silently take a suffix.
         const auto prompt = request.contains("prompt") ? stringField(request, "prompt") : std::optional<std::string>("");
         if (!prompt || prompt->size() > maxPromptBytes) {
             return "Custom vocabulary must be a string of at most 8192 bytes.";
@@ -208,41 +186,54 @@ std::variant<std::vector<std::string>, std::string> vocabularyTerms(const json &
     return terms;
 }
 
-struct VocabularyHints {
-    std::vector<std::string> included;
-    std::vector<std::string> omitted;
-    std::vector<whisper_token> tokens;
-    int tokenBudget;
-};
-
-VocabularyHints selectVocabulary(whisper_context *context, const std::vector<std::string> &terms) {
-    const auto defaults = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-    // whisper_full reserves the previous-text marker, then retains this many
-    // carried initial-prompt tokens. Use the loaded model's tokenizer and pass
-    // these exact tokens, avoiding upstream's suffix truncation entirely.
-    VocabularyHints hints{{}, {}, {}, std::max(0, std::min(defaults.n_max_text_ctx, whisper_n_text_ctx(context) / 2) - 1)};
-    std::string prompt;
-    for (const auto &term : terms) {
-        const auto candidate = prompt.empty() ? term : prompt + ", " + term;
-        if (candidate.size() > maxPromptBytes || hints.tokenBudget == 0) {
-            hints.omitted.push_back(term);
-            continue;
-        }
-        std::vector<whisper_token> tokens(static_cast<size_t>(hints.tokenBudget));
-        const auto count = whisper_tokenize(context, candidate.c_str(), tokens.data(), hints.tokenBudget);
-        if (count <= 0) {
-            hints.omitted.push_back(term);
-            continue;
-        }
-        tokens.resize(static_cast<size_t>(count));
-        hints.included.push_back(term);
-        hints.tokens = std::move(tokens);
-        prompt = candidate;
+bool supportsLanguage(const transcribe_capabilities &caps, const std::string &language) {
+    if (caps.n_languages <= 0 || caps.languages == nullptr) return true;
+    for (int i = 0; i < caps.n_languages; ++i) {
+        if (caps.languages[i] != nullptr && language == caps.languages[i]) return true;
     }
-    return hints;
+    return false;
 }
 
-void transcribe(whisper_context *context, whisper_vad_context *vad, int threads, const json &request) {
+int sessionThreadCount(const transcribe_model *model, int requestedThreads) {
+    if (const auto device = transcribe_model_device(model)) {
+        transcribe_device_info info{};
+        transcribe_device_info_init(&info);
+        if (transcribe_device_get_info(device, &info) == TRANSCRIBE_OK &&
+            (info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU ||
+             info.device_type == TRANSCRIBE_DEVICE_TYPE_IGPU)) {
+            // On GPU devices only the per-token decoder runs on CPU; keeping it on
+            // one thread avoids spin-waiting ggml worker stalls under load.
+            return 1;
+        }
+    }
+    return requestedThreads;
+}
+
+bool runWarmup(transcribe_model *model, int sessionThreads) {
+    transcribe_session_params sessionParams{};
+    transcribe_session_params_init(&sessionParams);
+    sessionParams.n_threads = sessionThreads;
+
+    transcribe_session *rawSession = nullptr;
+    if (transcribe_session_init(model, &sessionParams, &rawSession) != TRANSCRIBE_OK || !rawSession) {
+        return false;
+    }
+    const std::unique_ptr<transcribe_session, decltype(&transcribe_session_free)> session(
+        rawSession, transcribe_session_free);
+
+    transcribe_run_params runParams{};
+    transcribe_run_params_init(&runParams);
+    runParams.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+    std::vector<float> silence(kSampleRate, 0.0f);
+    const auto status = transcribe_run(session.get(), silence.data(), static_cast<int>(silence.size()), &runParams);
+    return status == TRANSCRIBE_OK;
+}
+
+void transcribeRequest(transcribe_model *model,
+                       const transcribe_capabilities &caps,
+                       transcribe_vad_session *vad,
+                       int sessionThreads,
+                       const json &request) {
     const auto id = stringField(request, "id");
     if (!id || id->empty() || id->size() > 256) {
         emitError("A transcription request needs a nonempty id (up to 256 bytes).");
@@ -254,7 +245,11 @@ void transcribe(whisper_context *context, whisper_vad_context *vad, int threads,
         return;
     }
     const auto language = request.contains("language") ? stringField(request, "language") : std::optional<std::string>("en");
-    if (!language || (*language != "auto" && whisper_lang_id(language->c_str()) < 0)) {
+    if (!language || language->empty()) {
+        emitError("The requested language is not supported.", *id);
+        return;
+    }
+    if (*language != "auto" && !supportsLanguage(caps, *language)) {
         emitError("The requested language is not supported.", *id);
         return;
     }
@@ -265,89 +260,109 @@ void transcribe(whisper_context *context, whisper_vad_context *vad, int threads,
     }
 
     const auto start = Clock::now();
-    const auto hints = selectVocabulary(context, std::get<std::vector<std::string>>(vocabulary));
     auto loaded = readAudio(*path);
     if (const auto failure = std::get_if<std::string>(&loaded)) {
         emitError(*failure, *id);
         return;
     }
     auto &audio = std::get<Audio>(loaded);
-    Progress progress{*id};
-    reportProgress(nullptr, nullptr, 0, &progress);
+    emit({{"type", "progress"}, {"id", *id}, {"value", 0.0}});
+
     std::string text;
     std::string detectedLanguage = *language;
-    if (!audio.silent) {
-        // A small CPU-only Silero pass rejects fan noise, tones, and other
-        // nonspeech that Whisper can otherwise turn into invented sentences.
-        // Its recurrent state is reset on each call, just like the ASR context.
-        if (!whisper_vad_detect_speech(vad, audio.samples.data(), static_cast<int>(audio.samples.size()))) {
-            emitError("Local speech detection failed. Try recording again.", *id);
-            return;
-        }
-        auto detection = whisper_vad_default_params();
-        detection.threshold = 0.5f;
-        detection.min_speech_duration_ms = 120;
-        const std::unique_ptr<whisper_vad_segments, decltype(&whisper_vad_free_segments)> segments(
-            whisper_vad_segments_from_probs(vad, detection), whisper_vad_free_segments);
-        if (!segments) {
-            emitError("Local speech detection failed. Try recording again.", *id);
-            return;
-        }
-        audio.silent = whisper_vad_segments_n_segments(segments.get()) == 0;
-        // Keep the complete recording when there is speech; this avoids cutting
-        // off quiet word boundaries or short pauses inside a sentence.
+    if (detectedLanguage == "auto" && !caps.supports_language_detect && caps.n_languages == 1 && caps.languages && caps.languages[0]) {
+        detectedLanguage = caps.languages[0];
     }
-    if (!audio.silent) {
-        auto parameters = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
-        parameters.n_threads = threads;
-        parameters.no_context = true; // Never leak one dictation into the next.
-        // Keep timestamp tokens during decoding: disabling them can omit whole
-        // passages when vocabulary hints are present. Segment text below still
-        // returns plain text, without exposing timestamps to the client.
-        parameters.no_timestamps = false;
-        parameters.translate = false;
-        parameters.print_special = false;
-        parameters.print_progress = false;
-        parameters.print_realtime = false;
-        parameters.print_timestamps = false;
-        parameters.suppress_blank = true;
-        parameters.suppress_nst = true;
-        parameters.language = language->c_str();
-        parameters.prompt_tokens = hints.tokens.empty() ? nullptr : hints.tokens.data();
-        parameters.prompt_n_tokens = static_cast<int>(hints.tokens.size());
-        parameters.carry_initial_prompt = !hints.tokens.empty();
-        parameters.temperature = 0;
-        parameters.temperature_inc = 0; // Deterministic, bounded dictation latency.
-        parameters.beam_search.beam_size = 5;
-        parameters.no_speech_thold = 0.6f;
-        parameters.progress_callback = reportProgress;
-        parameters.progress_callback_user_data = &progress;
 
-        if (whisper_full(context, parameters, audio.samples.data(), static_cast<int>(audio.samples.size())) != 0) {
+    if (!audio.silent) {
+        transcribe_vad_params vadParams{};
+        transcribe_vad_params_init(&vadParams);
+        vadParams.threshold = 0.5;
+        vadParams.min_speech_ms = 120;
+        const auto vadStatus = transcribe_vad_run(
+            vad, audio.samples.data(), static_cast<int>(audio.samples.size()), &vadParams);
+        if (vadStatus != TRANSCRIBE_OK) {
+            emitError("Local speech detection failed. Try recording again.", *id);
+            return;
+        }
+        transcribe_vad_result vadResult{};
+        transcribe_vad_result_init(&vadResult);
+        if (transcribe_vad_get_result(vad, &vadResult) != TRANSCRIBE_OK) {
+            emitError("Local speech detection failed. Try recording again.", *id);
+            return;
+        }
+        audio.silent = (vadResult.n_segments == 0);
+    }
+
+    if (!audio.silent) {
+        const char *arch = transcribe_model_arch_string(model);
+        if (arch && std::strcmp(arch, "parakeet") == 0) {
+            // Pad trailing silence so Parakeet does not clip the final syllable
+            // when capture stops immediately after speech.
+            audio.samples.resize(audio.samples.size() + parakeetTailPadSamples, 0.0f);
+        }
+
+        // Recreate the session per run so scratch allocations do not accumulate
+        // across long-running server lifetimes.
+        transcribe_session_params sessionParams{};
+        transcribe_session_params_init(&sessionParams);
+        sessionParams.n_threads = sessionThreads;
+
+        transcribe_session *rawSession = nullptr;
+        if (transcribe_session_init(model, &sessionParams, &rawSession) != TRANSCRIBE_OK || !rawSession) {
             emitError("Local transcription failed. Try recording again.", *id);
             return;
         }
-        const auto lang = whisper_lang_str(whisper_full_lang_id(context));
-        if (lang) detectedLanguage = lang;
-        for (int i = 0; i < whisper_full_n_segments(context); ++i) {
-            if (whisper_full_get_segment_no_speech_prob(context, i) > parameters.no_speech_thold) continue;
-            // Whisper owns punctuation and word spacing. Only trim the outside.
-            text += whisper_full_get_segment_text(context, i);
+        const std::unique_ptr<transcribe_session, decltype(&transcribe_session_free)> session(
+            rawSession, transcribe_session_free);
+
+        transcribe_run_params runParams{};
+        transcribe_run_params_init(&runParams);
+        runParams.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+        runParams.language = (*language == "auto") ? nullptr : language->c_str();
+
+        const auto &terms = std::get<std::vector<std::string>>(vocabulary);
+        std::vector<const char *> vocabPtrs;
+        if (!terms.empty() && transcribe_model_supports(model, TRANSCRIBE_FEATURE_VOCABULARY)) {
+            vocabPtrs.reserve(terms.size());
+            for (const auto &term : terms) vocabPtrs.push_back(term.c_str());
+            runParams.vocabulary = vocabPtrs.data();
+            runParams.n_vocabulary = static_cast<int32_t>(vocabPtrs.size());
+        }
+
+        const auto status = transcribe_run(
+            session.get(), audio.samples.data(), static_cast<int>(audio.samples.size()), &runParams);
+        if (status != TRANSCRIBE_OK &&
+            status != TRANSCRIBE_ERR_OUTPUT_TRUNCATED &&
+            status != TRANSCRIBE_ERR_OUTPUT_REPETITION) {
+            emitError("Local transcription failed. Try recording again.", *id);
+            return;
+        }
+
+        const char *fullText = transcribe_full_text(session.get());
+        if (fullText) text = fullText;
+
+        const char *detected = transcribe_detected_language(session.get());
+        if (detected && detected[0] != '\0') {
+            detectedLanguage = detected;
         }
     }
-    reportProgress(nullptr, nullptr, 100, &progress);
-    emit({{"type", "result"}, {"id", *id}, {"text", trim(std::move(text))},
-          {"duration", audio.duration}, {"elapsed", std::chrono::duration<double>(Clock::now() - start).count()},
-          {"language", detectedLanguage}, {"includedTerms", hints.included}, {"omittedTerms", hints.omitted},
-          {"tokenCount", hints.tokens.size()}, {"tokenBudget", hints.tokenBudget}});
+
+    emit({{"type", "progress"}, {"id", *id}, {"value", 1.0}});
+    emit({{"type", "result"},
+          {"id", *id},
+          {"text", trim(std::move(text))},
+          {"duration", audio.duration},
+          {"elapsed", std::chrono::duration<double>(Clock::now() - start).count()},
+          {"language", detectedLanguage}});
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
     std::ios::sync_with_stdio(false);
-    std::string model;
-    std::string vadModel;
+    std::string modelPath;
+    std::string vadModelPath;
     int threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -361,9 +376,9 @@ int main(int argc, char **argv) {
         }
         const std::string value = argv[++i];
         if (argument == "--model") {
-            model = value;
+            modelPath = value;
         } else if (argument == "--vad-model") {
-            vadModel = value;
+            vadModelPath = value;
         } else {
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), threads);
             if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || threads < 1 || threads > 32) {
@@ -373,37 +388,82 @@ int main(int argc, char **argv) {
         }
     }
     std::error_code error;
-    if (model.empty() || !std::filesystem::is_regular_file(model, error)) {
+    if (modelPath.empty() || !std::filesystem::is_regular_file(modelPath, error)) {
         emitError("The speech model is missing. Configure the server's speech model path.");
         return 2;
     }
-    if (vadModel.empty() || !std::filesystem::is_regular_file(vadModel, error)) {
+    if (vadModelPath.empty() || !std::filesystem::is_regular_file(vadModelPath, error)) {
         emitError("The speech detector is missing. Configure the server's VAD model path.");
         return 2;
     }
 
     watchParent();
-    whisper_log_set(libraryLog, nullptr);
-    ggml_log_set(libraryLog, nullptr);
-    auto parameters = whisper_context_default_params();
-    parameters.use_gpu = true;
-    parameters.flash_attn = true;
-    const std::unique_ptr<whisper_context, decltype(&whisper_free)> context(
-        whisper_init_from_file_with_params(model.c_str(), parameters), whisper_free);
-    if (!context) {
+    transcribe_log_set(libraryLog, nullptr);
+
+    transcribe_model_load_params asrLoadParams{};
+    transcribe_model_load_params_init(&asrLoadParams);
+    asrLoadParams.backend = TRANSCRIBE_BACKEND_AUTO;
+
+    transcribe_model *rawModel = nullptr;
+    if (transcribe_model_load_file(modelPath.c_str(), &asrLoadParams, &rawModel) != TRANSCRIBE_OK || !rawModel) {
         emitError("The model could not be loaded. Check available memory or download it again.");
         return 1;
     }
-    auto vadParameters = whisper_vad_default_context_params();
-    vadParameters.n_threads = std::min(threads, 2);
-    vadParameters.use_gpu = false;
-    const std::unique_ptr<whisper_vad_context, decltype(&whisper_vad_free)> vad(
-        whisper_vad_init_from_file_with_params(vadModel.c_str(), vadParameters), whisper_vad_free);
-    if (!vad) {
+    const std::unique_ptr<transcribe_model, decltype(&transcribe_model_free)> model(
+        rawModel, transcribe_model_free);
+    if ((transcribe_model_roles(model.get()) & TRANSCRIBE_ROLE_ASR) == 0) {
+        emitError("The configured speech model does not support speech recognition.");
+        return 1;
+    }
+    transcribe_capabilities caps{};
+    transcribe_capabilities_init(&caps);
+    if (transcribe_model_get_capabilities(model.get(), &caps) != TRANSCRIBE_OK) {
+        emitError("The speech model capabilities could not be read.");
+        return 1;
+    }
+
+    transcribe_model_load_params vadLoadParams{};
+    transcribe_model_load_params_init(&vadLoadParams);
+    vadLoadParams.backend = TRANSCRIBE_BACKEND_CPU;
+
+    transcribe_model *rawVadModel = nullptr;
+    if (transcribe_model_load_file(vadModelPath.c_str(), &vadLoadParams, &rawVadModel) != TRANSCRIBE_OK || !rawVadModel) {
         emitError("The local speech detector could not load. Rebuild Sotto to restore it.");
         return 1;
     }
-    emit({{"type", "ready"}, {"engineVersion", whisper_version()}});
+    const std::unique_ptr<transcribe_model, decltype(&transcribe_model_free)> vadModel(
+        rawVadModel, transcribe_model_free);
+    if ((transcribe_model_roles(vadModel.get()) & TRANSCRIBE_ROLE_VAD) == 0) {
+        emitError("The configured VAD file is not a supported speech detector.");
+        return 1;
+    }
+
+    transcribe_vad_session_params vadSessionParams{};
+    transcribe_vad_session_params_init(&vadSessionParams);
+    vadSessionParams.n_threads = std::min(threads, 2);
+
+    transcribe_vad_session *rawVadSession = nullptr;
+    if (transcribe_vad_session_init(vadModel.get(), &vadSessionParams, &rawVadSession) != TRANSCRIBE_OK || !rawVadSession) {
+        emitError("The local speech detector could not initialize. Rebuild Sotto to restore it.");
+        return 1;
+    }
+    const std::unique_ptr<transcribe_vad_session, decltype(&transcribe_vad_session_free)> vadSession(
+        rawVadSession, transcribe_vad_session_free);
+
+    const int sessionThreads = sessionThreadCount(model.get(), threads);
+    if (!runWarmup(model.get(), sessionThreads)) {
+        emitError("The speech model failed startup warm-up.");
+        return 1;
+    }
+
+    const char *backend = transcribe_model_backend(model.get());
+    std::string engineVersion = std::string("transcribe.cpp ") + transcribe_version();
+    if (backend && backend[0] != '\0') {
+        engineVersion += " (";
+        engineVersion += backend;
+        engineVersion += ")";
+    }
+    emit({{"type", "ready"}, {"engineVersion", engineVersion}});
 
     // Fixed-size reads prevent a malformed caller from allocating unbounded RAM.
     std::vector<char> buffer(maxRequestBytes + 1);
@@ -419,7 +479,7 @@ int main(int argc, char **argv) {
             emitError("Unknown request type.", stringField(request, "id").value_or(""));
             continue;
         }
-        transcribe(context.get(), vad.get(), threads, request);
+        transcribeRequest(model.get(), caps, vadSession.get(), sessionThreads, request);
     }
     if (!std::cin.eof()) {
         emitError("The request exceeds the 1 MB limit.");

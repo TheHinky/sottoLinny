@@ -6,7 +6,7 @@ import type { ModelHintUsage } from "../api";
 import { HelperProcess, type HelperResponse } from "./helper-process";
 import { checkCancellation, InferenceError } from "./inference-error";
 import { ModelVerifier, type ModelPin } from "./model-verification";
-import { linuxProofModelPin, macProofManifestSHA256, speechModelPin } from "./model-pins";
+import { linuxProofModelPin, macProofManifestSHA256, resolveSpeechModelSpec } from "./model-pins";
 
 export { InferenceError } from "./inference-error";
 
@@ -77,6 +77,7 @@ export interface ProofInferenceResult {
 }
 
 export interface InferenceBackend {
+  readonly speechModelID?: string;
   readiness(proofreadingEnabled?: boolean): Promise<InferenceReadiness>;
   warmUp(proofreadingEnabled?: boolean, signal?: AbortSignal): Promise<void>;
   transcribe(
@@ -145,6 +146,7 @@ function vocabularyDiagnostics(
 
 /** The helper executables own inference; the server owns paths, deadlines and pins. */
 export class NativeInference implements InferenceBackend {
+  readonly speechModelID: string;
   private readonly configuration: InferenceConfiguration;
   private readonly speech: HelperProcess;
   private readonly proof: HelperProcess;
@@ -158,9 +160,11 @@ export class NativeInference implements InferenceBackend {
     fixturePins?: { speech?: ModelPin; proof?: ModelPin },
   ) {
     this.configuration = createInferenceConfiguration(configuration);
+    const speechSpec = resolveSpeechModelSpec(this.configuration.speechModel);
+    this.speechModelID = speechSpec.id;
     // Constructor-only fixture injection is never exposed by server configuration
     // or the CLI. Production always enforces the immutable native-model pins.
-    this.speechPin = fixturePins ? fixturePins.speech : speechModelPin;
+    this.speechPin = fixturePins ? fixturePins.speech : speechSpec.pin;
     this.proofPin = fixturePins
       ? fixturePins.proof
       : process.platform === "darwin"
@@ -170,7 +174,7 @@ export class NativeInference implements InferenceBackend {
       !fixturePins && process.platform === "darwin" ? macProofManifestSHA256 : undefined;
     const config = this.configuration;
     this.speech = new HelperProcess({
-      name: "Whisper",
+      name: "Speech",
       executable: config.speechHelper,
       arguments: [
         "--model",
